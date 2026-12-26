@@ -1,0 +1,28 @@
+{
+  "name": "shaka-partner-pc",
+  "version": "0.1.0",
+  "description": "샤카 파트너즈 PC 자동 올리기 — 내 PC 의 크롬으로 매일 오늘의 글을 올리는 작은 프로그램",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "shaka-partner-pc": "bin/shaka-pc.mjs",
+    "shaka-pc": "bin/shaka-pc.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "install.sh",
+    "install.ps1",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "optionalDependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}
