@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {main, COMMANDS, HELP} from '../bin/shaka-pc.mjs';
 import {configPath, statePath, loadConfig, loadState} from '../src/config.mjs';
 import {randomWaitMs, AnomalyError} from '../src/safety.mjs';
-import {windowsTaskXml, macLaunchPlist, linuxCronLine, parseAt, validateJitter, nextRunAt, windowLabel, schedulePlan} from '../src/schedule.mjs';
+import {windowsTaskXml, macLaunchPlist, linuxCronLine, parseAt, validateJitter, nextRunAt, windowLabel, schedulePlan, taskXmlUtf16Bytes} from '../src/schedule.mjs';
 import {publishWordpress} from '../src/adapters/wordpress.mjs';
 import {normalizeNaverPostUrl, composeNaverBody, publishNaverBlog} from '../src/adapters/naver-blog.mjs';
 import {normalizeTistoryPostUrl, composeTistoryBody} from '../src/adapters/tistory.mjs';
@@ -155,6 +155,13 @@ test('SCH1 Windows XML — RandomDelay PT45M · StartBoundary · run --scheduled
   assert.ok(xml.includes('<Command>C:\\Users\\u\\node.exe</Command>'));
   assert.ok(xml.includes('run --scheduled'));
   assert.ok(xml.includes('<LogonType>InteractiveToken</LogonType>'));
+  // ★ 스키마 sequence: Enabled → StartBoundary → RandomDelay → ScheduleByDay (schtasks /Create /XML 이 순서를 본다)
+  assert.ok(xml.indexOf('<Enabled>true</Enabled>') < xml.indexOf('<StartBoundary>'), 'Enabled 가 StartBoundary 보다 먼저');
+  assert.ok(xml.indexOf('<StartBoundary>') < xml.indexOf('<RandomDelay>'), 'StartBoundary 가 RandomDelay 보다 먼저');
+  assert.ok(xml.indexOf('<RandomDelay>') < xml.indexOf('<ScheduleByDay>'), 'RandomDelay 가 ScheduleByDay 보다 먼저');
+  const buf = taskXmlUtf16Bytes(xml);
+  assert.deepEqual([...buf.subarray(0, 2)], [0xFF, 0xFE], 'UTF-16LE BOM');
+  assert.equal(buf.subarray(2).toString('utf16le'), xml, '선언(UTF-16)과 실제 바이트가 같다');
   const plist = macLaunchPlist({nodePath: '/usr/local/bin/node', cliPath: '/Users/u/.shaka-pc/app/bin/shaka-pc.mjs', at: '08:30', jitterMin: 45, logDir: '/Users/u/.shaka-pc/logs'});
   assert.ok(plist.includes('<key>Label</key><string>kr.shaka.pc</string>'));
   assert.ok(plist.includes('<key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer>'));
@@ -164,6 +171,10 @@ test('SCH1 Windows XML — RandomDelay PT45M · StartBoundary · run --scheduled
   const cron = linuxCronLine({nodePath: '/usr/bin/node', cliPath: '/h/app/bin/shaka-pc.mjs', at: '08:30', jitterMin: 45});
   assert.ok(cron.startsWith('30 8 * * *'));
   assert.ok(cron.includes('run --scheduled'));
+  // crontab 은 % 를 줄바꿈으로 바꾼다 → 이스케이프된 \% 만 쓴다 · RANDOM 은 bash 전용 → bash -c
+  assert.ok(cron.includes('\\%'), cron);
+  assert.equal(cron.includes(' % '), false, '이스케이프 없는 % 가 없다');
+  assert.ok(cron.includes("bash -c 'sleep $((RANDOM \\% 2701)); exec"), cron);
   // 검증 · 라벨 · 다음 실행
   assert.deepEqual(parseAt('08:30'), {hour: 8, minute: 30});
   assert.throws(() => parseAt('25:00'));
@@ -213,10 +224,90 @@ test('SCH3 uninstall — 예약 파일 · config · state 를 지운다', async 
   assert.equal(existsSync(statePath(home)), true);
   const r = await withIo(['uninstall'], deps);
   assert.equal(r.code, 0);
+  // README 의 「uninstall 로 열쇠 폐기」 — 서버 pc/disconnect 를 먼저 부른다
+  const disc = fetchImpl.calls.find(c => c.url.includes('/api/v1/pc/disconnect'));
+  assert.ok(disc, 'pc/disconnect 호출');
+  assert.equal(disc.method, 'POST');
   assert.equal(existsSync(configPath(home)), false);
   assert.equal(existsSync(statePath(home)), false);
   assert.equal(existsSync(join(home, 'Library', 'LaunchAgents', 'kr.shaka.pc.plist')), false);
   assert.ok(r.out.includes('지웠어요'));
+});
+
+test('SCH4 schedule install(win32) — 작업 XML 을 UTF-16LE(BOM) 으로 쓰고 schtasks /Create /XML 을 부른다', async (t) => {
+  const fetchImpl = routerFetch((u) => (u.includes('pickle/pair') ? pairOk() : u.includes('pc/heartbeat') ? {status: 200, json: {ok: true, data: {received: true}}} : null));
+  const home = await seedPair(t, fetchImpl);
+  const execs = [];
+  const deps = {home, fetchImpl, platform: 'win32', exec: (cmd, args) => { execs.push([cmd, ...args]); return ''; }};
+  const r = await withIo(['schedule', 'install', '--at', '08:30'], deps);
+  assert.equal(r.code, 0, r.err);
+  const xmlFile = join(home, '.shaka-pc', 'shaka-pc-task.xml');
+  assert.equal(existsSync(xmlFile), true);
+  const bytes = readFileSync(xmlFile);
+  assert.deepEqual([...bytes.subarray(0, 2)], [0xFF, 0xFE], 'UTF-16LE BOM');
+  const text = bytes.subarray(2).toString('utf16le');
+  assert.ok(text.includes('<RandomDelay>PT45M</RandomDelay>'));
+  assert.ok(text.indexOf('<Enabled>true</Enabled>') < text.indexOf('<StartBoundary>'));
+  assert.ok(text.indexOf('<StartBoundary>') < text.indexOf('<RandomDelay>'));
+  assert.ok(text.indexOf('<RandomDelay>') < text.indexOf('<ScheduleByDay>'));
+  assert.ok(execs.some(e => e[0] === 'schtasks' && e.includes('/Create') && e.includes('/XML') && e.includes(xmlFile)), JSON.stringify(execs));
+});
+
+// ── login ────────────────────────────────────────────────────────────────────
+function loginBrowser() {
+  let polls = 0;
+  const page = {
+    _url: 'https://nid.naver.com/nidlogin.login',
+    _text: '네이버 로그인',
+    async goto() { this._url = 'https://nid.naver.com/nidlogin.login?url=blog'; this._text = '네이버 로그인'; },
+    url() { return this._url; },
+    async evaluate() {
+      polls += 1;
+      if (polls >= 2) { this._url = 'https://blog.naver.com/shaka_blog'; this._text = '내 블로그'; }
+      return this._text;
+    },
+  };
+  return {context: null, page, close: async () => {}};
+}
+
+test('LOGIN1 login 성공 — ok 하트비트를 보내고, 이상 신호로 멈춘 pause 를 푼다(사람이 누른 pause 는 그대로)', async (t) => {
+  const fetchImpl = routerFetch((u) => {
+    if (u.includes('pickle/pair')) return pairOk();
+    if (u.includes('pc/jobs')) return {status: 200, json: {ok: true, data: JOBS_OK}};
+    if (u.includes('pc/heartbeat')) return {status: 200, json: {ok: true, data: {received: true, alerts: []}}};
+    return null;
+  });
+  const home = await seedPair(t, fetchImpl);
+  // ① 캡차로 멈춘 상태를 만든다
+  await withIo(['run'], runDeps(home, fetchImpl, {
+    sleep: async () => {},
+    runBrowserPublish: async () => { throw new AnomalyError('captcha_needed', '로봇 확인 화면', 'https://nid.naver.com/'); },
+  }));
+  assert.equal(loadState(home).paused, true);
+  assert.equal(loadState(home).pausedReason, 'captcha_needed');
+  fetchImpl.calls.length = 0;
+  // ② login --channel blog 성공 → ok 하트비트 + 멈춤 해제
+  const r = await withIo(['login', '--channel', 'blog'], {
+    home, fetchImpl, platform: 'darwin', sleep: async () => {}, loginPollMs: 1, loginTimeoutMs: 2000,
+    makeBrowser: async () => loginBrowser(), now: () => new Date('2026-12-27T09:00:00+09:00'),
+  });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(r.out.includes('네이버 블로그 로그인 확인 ✓'), r.out);
+  const hb = fetchImpl.calls.find(c => c.url.includes('pc/heartbeat'));
+  assert.ok(hb, 'ok 하트비트');
+  assert.deepEqual(hb.body.channels, [{channelKey: 'blog', state: 'ok'}]);
+  const st = loadState(home);
+  assert.equal(st.paused, false, '이상 신호 멈춤이 풀린다');
+  assert.equal(st.pausedReason, null);
+  assert.ok(r.out.includes('멈춤을 풀었어요'), r.out);
+  // ③ 사람이 누른 pause(resume) 는 login 이 건드리지 않는다
+  await withIo(['pause'], runDeps(home, fetchImpl));
+  await withIo(['login', '--channel', 'blog'], {
+    home, fetchImpl, platform: 'darwin', sleep: async () => {}, loginPollMs: 1, loginTimeoutMs: 2000,
+    makeBrowser: async () => loginBrowser(), now: () => new Date('2026-12-27T09:00:00+09:00'),
+  });
+  assert.equal(loadState(home).paused, true, '사람이 누른 pause 는 유지');
+  assert.equal(loadState(home).pausedReason, 'user');
 });
 
 // ── run ─────────────────────────────────────────────────────────────────────

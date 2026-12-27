@@ -22,7 +22,7 @@ import {
 } from '../src/config.mjs';
 import {createApi} from '../src/api.mjs';
 import {browserAdapterOf, wordpress} from '../src/adapters/index.mjs';
-import {schedulePlan, nextRunAt, windowLabel, parseAt} from '../src/schedule.mjs';
+import {schedulePlan, nextRunAt, windowLabel, parseAt, taskXmlUtf16Bytes} from '../src/schedule.mjs';
 
 export const VERSION = '0.1.0';
 export const COMMANDS = ['pair', 'login', 'run', 'status', 'pause', 'resume', 'schedule', 'uninstall'];
@@ -217,6 +217,14 @@ async function cmdLogin(flags, d) {
     try {
       await api.heartbeat({runnerVersion: VERSION, engine: cfg.engine, os: d.platform, channels: ok.map((channelKey) => ({channelKey, state: 'ok'}))});
     } catch { /* 알림 보고 실패는 로그인 확인을 막지 않는다 */ }
+    // 로그인 확인 ✓ → 이상 신호(캡차·로그인 풀림·보호조치)로 멈춰 있던 회로를 닫는다.
+    //   서버 알림은 ok 하트비트로 풀리는데 이 PC 의 state.paused 가 남으면 다음 실행이 영영 건너뛰므로 함께 푼다.
+    //   (사람이 직접 `pause` 한 것 = pausedReason 'user' 는 건드리지 않는다.)
+    const st = loadState(d.home);
+    if (st.paused && st.pausedReason && st.pausedReason !== 'user') {
+      saveState({...st, paused: false, pausedAt: null, pausedReason: null}, d.home);
+      d.out('멈춤을 풀었어요 — 다음 예약부터 다시 알아서 올려요.');
+    }
     return 0;
   } finally {
     await b.close();
@@ -390,7 +398,9 @@ async function cmdSchedule(flags, rest, d) {
   const jitterMin = Number(jitter);
   mkdirSync(dirname(plan.filePath), {recursive: true, mode: 0o700});
   mkdirSync(logDir(d.home), {recursive: true, mode: 0o700});
-  writeFileSync(plan.filePath, plan.content, 'utf8');
+  // Windows 작업 스케줄러는 UTF-16LE(BOM) XML 만 읽는다 — 선언(encoding="UTF-16")과 실제 바이트를 맞춘다.
+  if (plan.kind === 'schtasks') writeFileSync(plan.filePath, taskXmlUtf16Bytes(plan.content));
+  else writeFileSync(plan.filePath, plan.content, 'utf8');
   let ran = 0;
   for (const [cmd, args] of plan.install) {
     try { d.exec(cmd, args); ran++; } catch { /* bootout 실패는 정상(처음 등록) */ }
@@ -415,6 +425,15 @@ async function cmdSchedule(flags, rest, d) {
 }
 
 async function cmdUninstall(flags, d) {
+  // 이 PC 의 열쇠를 샤카에서도 폐기한다(README 「uninstall 로 언제든 폐기」 — 서버에 못 닿아도 로컬은 지운다).
+  const cfg = loadConfig(d.home);
+  if (cfg && cfg.token) {
+    try {
+      const api = createApi({server: cfg.server, token: cfg.token, fetchImpl: d.fetchImpl});
+      await api.disconnect();
+      d.out('샤카 계정 연결도 폐기했어요.');
+    } catch { /* 서버 연결 실패는 로컬 정리를 막지 않는다 */ }
+  }
   try {
     const plan = schedulePlan({platform: d.platform, home: d.home, nodePath: process.execPath, cliPath: CLI_PATH, uid: d.uid});
     for (const [cmd, args] of plan.remove) { try { d.exec(cmd, args); } catch { /* ignore */ } }

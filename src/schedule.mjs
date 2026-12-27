@@ -39,10 +39,12 @@ export function windowsTaskXml({nodePath, cliPath, at = '08:30', jitterMin = 45,
     '  <RegistrationInfo><Description>Shaka Partner PC auto post</Description></RegistrationInfo>',
     '  <Triggers>',
     '    <CalendarTrigger>',
-    `      <StartBoundary>${xmlEscape(start)}</StartBoundary>`,
+    // ★ 요소 순서는 스키마(taskschedulerschema)의 sequence 그대로 — Enabled → StartBoundary → RandomDelay → ScheduleByDay.
+    //   순서가 어긋나면 schtasks /Create /XML 이 "The task XML is malformed" 로 거절한다.
     '      <Enabled>true</Enabled>',
-    '      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>',
+    `      <StartBoundary>${xmlEscape(start)}</StartBoundary>`,
     `      <RandomDelay>PT${jitter}M</RandomDelay>`,
+    '      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>',
     '    </CalendarTrigger>',
     '  </Triggers>',
     '  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>',
@@ -91,12 +93,25 @@ export function macLaunchPlist({nodePath, cliPath, at = '08:30', jitterMin = 45,
   ].join('\n');
 }
 
-/** Linux — crontab 에 붙여넣을 한 줄(자동 등록은 하지 않는다). */
+/**
+ * Linux — crontab 에 붙여넣을 한 줄(자동 등록은 하지 않는다).
+ *   · crontab 은 `%` 를 줄바꿈으로 바꾼다 → `\%` 로 이스케이프(cron 이 먼저 풀어 셸에 `%` 를 넘긴다).
+ *   · `RANDOM` 은 bash 전용이라 /bin/sh(dash) 에서는 빈 값이다 → `bash -c` 로 감싼다.
+ */
 export function linuxCronLine({nodePath, cliPath, at = '08:30', jitterMin = 45} = {}) {
   if (!nodePath || !cliPath) throw new Error('nodePath · cliPath 가 필요해요.');
   const {hour, minute} = parseAt(at);
   const jitter = validateJitter(jitterMin);
-  return `${minute} ${hour} * * * sleep $(( RANDOM % ${jitter * 60 + 1} )) && "${nodePath}" "${cliPath}" run --scheduled`;
+  const inner = `sleep $((RANDOM % ${jitter * 60 + 1})); exec "${nodePath}" "${cliPath}" run --scheduled`;
+  return `${minute} ${hour} * * * bash -c '${inner.replace(/%/g, '\\%')}'`;
+}
+
+/**
+ * Windows 작업 스케줄러(`schtasks /Create /XML`)는 UTF-16LE(BOM) XML 만 읽는다 — UTF-8 파일은
+ * "The task XML is malformed" 로 거절된다. 선언(encoding="UTF-16")과 실제 바이트를 맞춘다.
+ */
+export function taskXmlUtf16Bytes(xml) {
+  return Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(String(xml ?? ''), 'utf16le')]);
 }
 
 /**
